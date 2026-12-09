@@ -11,6 +11,7 @@ import {
 import { ConsumerProfileModalComponent } from '../../shared/consumer-profile-modal.component';
 import { BillFormModalComponent } from '../../shared/bill-form-modal.component';
 import { CleaningFormModalComponent } from '../../shared/cleaning-form-modal.component';
+import { DeleteConsumerModalComponent } from '../../shared/delete-consumer-modal.component';
 
 @Component({
   selector: 'app-consumer-detail',
@@ -21,6 +22,7 @@ import { CleaningFormModalComponent } from '../../shared/cleaning-form-modal.com
     ConsumerProfileModalComponent,
     BillFormModalComponent,
     CleaningFormModalComponent,
+    DeleteConsumerModalComponent,
   ],
   template: `
     <div style="margin-bottom: 14px;">
@@ -57,6 +59,9 @@ import { CleaningFormModalComponent } from '../../shared/cleaning-form-modal.com
             </button>
             <button type="button" class="btn btn-primary" (click)="openNewBill()">
               + Add Bill
+            </button>
+            <button type="button" class="btn btn-danger-outline" (click)="deleteModalOpen.set(true)">
+              Delete Consumer
             </button>
           </div>
         </div>
@@ -339,6 +344,13 @@ import { CleaningFormModalComponent } from '../../shared/cleaning-form-modal.com
         [initialEvent]="editingCleaning()"
         (close)="cleaningModalOpen.set(false)"
       />
+
+      <app-delete-consumer-modal
+        [open]="deleteModalOpen()"
+        [consumer]="c"
+        (close)="deleteModalOpen.set(false)"
+        (deleted)="onConsumerDeleted()"
+      />
     }
   `,
   styles: [`
@@ -403,6 +415,7 @@ export class ConsumerDetailComponent implements OnInit {
   readonly editingBill = signal<SolarBill | null>(null);
   readonly cleaningModalOpen = signal(false);
   readonly editingCleaning = signal<CleaningEvent | null>(null);
+  readonly deleteModalOpen = signal(false);
   readonly deleteConfirmText = signal('');
 
   readonly formatInr = formatInr;
@@ -474,6 +487,10 @@ export class ConsumerDetailComponent implements OnInit {
 
   async deleteConsumer(cNum: string): Promise<void> {
     await this.adminService.deleteConsumerCascade(cNum);
+    await this.router.navigateByUrl('/');
+  }
+
+  async onConsumerDeleted(): Promise<void> {
     await this.router.navigateByUrl('/');
   }
 }

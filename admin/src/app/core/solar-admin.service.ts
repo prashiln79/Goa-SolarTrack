@@ -487,23 +487,54 @@ export class SolarAdminService {
   }
 
   /**
-   * Deletes a consumer profile document and all its bills & cleanings subcollections.
+   * Deletes a consumer profile document, legacy flat docs, and all bills & cleanings subcollections.
    */
   async deleteConsumerCascade(consumerNumber: string): Promise<void> {
     const cNum = consumerNumber.trim();
+    if (!cNum) throw new Error('Consumer number is required.');
     this.mutating.set(true);
     try {
-      const [billsSnap, cleaningsSnap] = await Promise.all([
+      const [billsSnap, cleaningsSnap, rootSnap] = await Promise.all([
         getDocs(collection(firestoreDb, 'solar', cNum, 'bills')),
         getDocs(collection(firestoreDb, 'solar', cNum, 'cleanings')),
+        getDocs(collection(firestoreDb, 'solar')),
       ]);
 
-      const refs = [
+      const matchingRootDocs = rootSnap.docs.filter((d) => {
+        if (d.id === 'ping') return false;
+        const docConsumer = String(d.data()?.['consumerNumber'] || '').trim();
+        return (
+          d.id === cNum ||
+          d.id === `${cNum}_profile` ||
+          d.id.startsWith(`${cNum}_bill_`) ||
+          docConsumer === cNum
+        );
+      });
+
+      const subDocRefs = await Promise.all(
+        matchingRootDocs
+          .filter((d) => d.id !== cNum && !this.isNonConsumerDocId(d.id))
+          .map(async (d) => {
+            const [subBills, subCleans] = await Promise.all([
+              getDocs(collection(firestoreDb, 'solar', d.id, 'bills')),
+              getDocs(collection(firestoreDb, 'solar', d.id, 'cleanings')),
+            ]);
+            return [...subBills.docs.map((x) => x.ref), ...subCleans.docs.map((x) => x.ref)];
+          })
+      );
+
+      const uniqueRefs = new Map<string, ReturnType<typeof doc>>();
+      for (const ref of [
         ...billsSnap.docs.map((d) => d.ref),
         ...cleaningsSnap.docs.map((d) => d.ref),
-        doc(firestoreDb, 'solar', `${cNum}_profile`),
+        ...subDocRefs.flat(),
+        ...matchingRootDocs.map((d) => d.ref),
         doc(firestoreDb, 'solar', cNum),
-      ];
+      ]) {
+        uniqueRefs.set(ref.path, ref);
+      }
+
+      const refs = Array.from(uniqueRefs.values());
 
       // Firestore batch limit is 500 ops per commit
       for (let i = 0; i < refs.length; i += 450) {

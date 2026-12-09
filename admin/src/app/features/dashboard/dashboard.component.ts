@@ -2,10 +2,11 @@ import { Component, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { SolarAdminService } from '../../core/solar-admin.service';
-import { formatDateTime, formatInr } from '../../core/solar.models';
+import { ConsumerSummary, formatDateTime, formatInr } from '../../core/solar.models';
 import { ConsumerProfileModalComponent } from '../../shared/consumer-profile-modal.component';
 import { BillFormModalComponent } from '../../shared/bill-form-modal.component';
 import { CleaningFormModalComponent } from '../../shared/cleaning-form-modal.component';
+import { DeleteConsumerModalComponent } from '../../shared/delete-consumer-modal.component';
 
 @Component({
   selector: 'app-dashboard',
@@ -16,6 +17,7 @@ import { CleaningFormModalComponent } from '../../shared/cleaning-form-modal.com
     ConsumerProfileModalComponent,
     BillFormModalComponent,
     CleaningFormModalComponent,
+    DeleteConsumerModalComponent,
   ],
   template: `
     <div class="page-header">
@@ -190,6 +192,13 @@ import { CleaningFormModalComponent } from '../../shared/cleaning-form-modal.com
                       >
                         + Care
                       </button>
+                      <button
+                        type="button"
+                        class="btn btn-danger-outline btn-sm"
+                        (click)="deletingConsumer.set(item)"
+                      >
+                        Delete
+                      </button>
                     </div>
                   </td>
                 </tr>
@@ -217,6 +226,12 @@ import { CleaningFormModalComponent } from '../../shared/cleaning-form-modal.com
       [consumerNumber]="quickCleanConsumer() || ''"
       (close)="quickCleanConsumer.set(null)"
     />
+
+    <app-delete-consumer-modal
+      [open]="deletingConsumer() !== null"
+      [consumer]="deletingConsumer()"
+      (close)="deletingConsumer.set(null)"
+    />
   `,
   styles: [`
     .link-primary {
@@ -236,6 +251,7 @@ export class DashboardComponent {
   readonly createConsumerOpen = signal(false);
   readonly quickBillConsumer = signal<string | null>(null);
   readonly quickCleanConsumer = signal<string | null>(null);
+  readonly deletingConsumer = signal<ConsumerSummary | null>(null);
 
   readonly formatInr = formatInr;
   readonly formatDateTime = formatDateTime;
