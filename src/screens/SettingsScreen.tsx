@@ -3,7 +3,7 @@
 // Matches Goa-SolarTrack Design System (Android Exclusive)
 // ============================================================
 
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   View,
   Text,
@@ -19,20 +19,33 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { SystemProfile, SyncStatus } from '../types/solar';
+import { SolarBill, SystemProfile, SyncStatus } from '../types/solar';
 import { testFirestoreConnection, seedCanonicalData } from '../services/solarStorage';
 import { runCanonicalVerification } from '../domain/energyAccounting';
 import { DateField } from '../components/ui/DatePickerModal';
 import {
   getRemindersEnabledAsync,
   setRemindersEnabledAsync,
-  sendInstantTestNotificationAsync,
+  getBillRemindersEnabledAsync,
+  setBillRemindersEnabledAsync,
+  requestNotificationPermissionAsync,
+  syncBillNotificationsAsync,
+  cancelAllBillNotificationsAsync,
+  cancelAllCareNotificationsAsync,
 } from '../services/notificationService';
+import {
+  formatReminderTriggerDate,
+  getNextBillReminderSummary,
+} from '../domain/billReminders';
 import { SHADOW } from '../constants/theme';
 
 interface SettingsScreenProps {
   profile: SystemProfile;
+  bills?: SolarBill[];
   syncStatus: SyncStatus;
+  remindersEnabled?: boolean;
+  billRemindersEnabled?: boolean;
+  onNotificationPrefsChange?: (careEnabled: boolean, billEnabled: boolean) => void;
   onProfileSave: (updated: SystemProfile) => Promise<void>;
   onDataRefresh: () => Promise<void>;
   onSwitchConsumer?: () => void;
@@ -62,9 +75,15 @@ function formatLastSynced(timestamp?: Date | number | null): string {
   return isToday ? `Today, ${timeStr}` : `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${timeStr}`;
 }
 
+const EMPTY_BILLS: SolarBill[] = [];
+
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   profile,
+  bills = EMPTY_BILLS,
   syncStatus,
+  remindersEnabled: remindersEnabledProp,
+  billRemindersEnabled: billRemindersEnabledProp,
+  onNotificationPrefsChange,
   onProfileSave,
   onDataRefresh,
   onSwitchConsumer,
@@ -82,7 +101,10 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   // Status flags
   const [isTestingConn, setIsTestingConn]       = useState(false);
   const [isSyncing, setIsSyncing]               = useState(false);
-  const [remindersEnabled, setRemindersEnabled] = useState(true);
+  const [localCareEnabled, setLocalCareEnabled] = useState(true);
+  const [localBillEnabled, setLocalBillEnabled] = useState(true);
+  const remindersEnabled = remindersEnabledProp ?? localCareEnabled;
+  const billRemindersEnabled = billRemindersEnabledProp ?? localBillEnabled;
 
   // Profile edit fields
   const [capacityKw, setCapacityKw]         = useState(profile.capacityKw ? String(profile.capacityKw) : '5.3');
@@ -95,16 +117,26 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [systemCost, setSystemCost]         = useState(profile.systemCostInr ? String(profile.systemCostInr) : '300000');
   const [isSavingProfile, setIsSavingProfile] = useState(false);
 
-  // Load reminders preference on mount
+  // Load reminders preferences on mount
   React.useEffect(() => {
     let mounted = true;
-    getRemindersEnabledAsync().then((val) => {
-      if (mounted) setRemindersEnabled(val);
-    });
+    Promise.all([getRemindersEnabledAsync(), getBillRemindersEnabledAsync()]).then(
+      ([careVal, billVal]) => {
+        if (mounted) {
+          setLocalCareEnabled(careVal);
+          setLocalBillEnabled(billVal);
+        }
+      }
+    );
     return () => {
       mounted = false;
     };
   }, []);
+
+  const nextBillReminderSummary = useMemo(
+    () => getNextBillReminderSummary(bills),
+    [bills]
+  );
 
   // Sync systemCost state whenever profile.systemCostInr updates
   React.useEffect(() => {
@@ -142,13 +174,43 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   };
 
   const handleToggleReminders = async (val: boolean) => {
-    setRemindersEnabled(val);
+    if (val) {
+      const granted = await requestNotificationPermissionAsync();
+      if (!granted) {
+        Alert.alert(
+          'Permission Required',
+          'Please grant notification permission for Goa SolarTrack in your Android system settings.'
+        );
+        return;
+      }
+    }
+    setLocalCareEnabled(val);
     await setRemindersEnabledAsync(val);
+    if (!val) {
+      await cancelAllCareNotificationsAsync();
+    }
+    onNotificationPrefsChange?.(val, billRemindersEnabled);
   };
 
-  const handleSendTestNotification = async () => {
-    await sendInstantTestNotificationAsync();
-    Alert.alert('Reminder Sent', 'A test reminder has been triggered to your notification tray.');
+  const handleToggleBillReminders = async (val: boolean) => {
+    if (val) {
+      const granted = await requestNotificationPermissionAsync();
+      if (!granted) {
+        Alert.alert(
+          'Permission Required',
+          'Please grant notification permission for Goa SolarTrack in your Android system settings.'
+        );
+        return;
+      }
+    }
+    setLocalBillEnabled(val);
+    await setBillRemindersEnabledAsync(val);
+    if (val) {
+      await syncBillNotificationsAsync(bills);
+    } else {
+      await cancelAllBillNotificationsAsync();
+    }
+    onNotificationPrefsChange?.(remindersEnabled, val);
   };
 
   const handleTestConnection = async () => {
@@ -704,6 +766,50 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <View style={styles.sheetSectionCard}>
                 <View style={styles.toggleRow}>
                   <View style={{ flex: 1, paddingRight: 10 }}>
+                    <Text style={styles.toggleTitle}>Monthly Bill Reminders</Text>
+                    <Text style={styles.toggleSubtitle}>
+                      Reminds on the 1st (9:00 AM) and month-end (6:00 PM) to add your electricity bill.
+                    </Text>
+                  </View>
+                  <Switch
+                    value={billRemindersEnabled}
+                    onValueChange={handleToggleBillReminders}
+                    thumbColor={billRemindersEnabled ? '#EA580C' : '#CBD5E1'}
+                    trackColor={{ false: '#E2E8F0', true: '#FFEDD5' }}
+                  />
+                </View>
+
+                {billRemindersEnabled && (
+                  <View style={styles.schedulePreviewBox}>
+                    <View style={styles.schedulePreviewRow}>
+                      <Ionicons name="calendar-outline" size={14} color="#EA580C" />
+                      <Text style={styles.schedulePreviewText}>
+                        Start of month:{' '}
+                        <Text style={styles.schedulePreviewValue}>
+                          {nextBillReminderSummary.nextStartReminder
+                            ? formatReminderTriggerDate(nextBillReminderSummary.nextStartReminder.triggerDate)
+                            : '1st of month, 9:00 AM'}
+                        </Text>
+                      </Text>
+                    </View>
+                    <View style={styles.schedulePreviewRow}>
+                      <Ionicons name="time-outline" size={14} color="#EA580C" />
+                      <Text style={styles.schedulePreviewText}>
+                        Month end:{' '}
+                        <Text style={styles.schedulePreviewValue}>
+                          {nextBillReminderSummary.nextEndReminder
+                            ? formatReminderTriggerDate(nextBillReminderSummary.nextEndReminder.triggerDate)
+                            : 'Last day of month, 6:00 PM'}
+                        </Text>
+                      </Text>
+                    </View>
+                  </View>
+                )}
+
+                <View style={[styles.dataDivider, { marginVertical: 12 }]} />
+
+                <View style={styles.toggleRow}>
+                  <View style={{ flex: 1, paddingRight: 10 }}>
                     <Text style={styles.toggleTitle}>Solar Care Reminders</Text>
                     <Text style={styles.toggleSubtitle}>
                       Receive reminders for panel wash, inverter checks, and roof cleaning.
@@ -717,15 +823,6 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                   />
                 </View>
               </View>
-
-              <TouchableOpacity
-                style={styles.testNotificationBtn}
-                onPress={handleSendTestNotification}
-                activeOpacity={0.8}
-              >
-                <Ionicons name="paper-plane-outline" size={16} color="#EA580C" />
-                <Text style={styles.testNotificationBtnText}>Send Test Reminder</Text>
-              </TouchableOpacity>
             </ScrollView>
 
             <View style={[styles.modalFooter, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
@@ -1375,22 +1472,27 @@ const styles = StyleSheet.create({
     marginTop: 2,
     lineHeight: 16,
   },
-  testNotificationBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 12,
-    borderRadius: 12,
+  schedulePreviewBox: {
+    marginTop: 10,
+    padding: 10,
+    borderRadius: 10,
     backgroundColor: '#FFF7ED',
     borderWidth: 1,
     borderColor: '#FED7AA',
-    marginBottom: 10,
+    gap: 6,
   },
-  testNotificationBtnText: {
-    fontSize: 13.5,
+  schedulePreviewRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  schedulePreviewText: {
+    fontSize: 11.5,
+    color: '#7C2D12',
+  },
+  schedulePreviewValue: {
     fontWeight: '700',
-    color: '#EA580C',
+    color: '#C2410C',
   },
 
   // Privacy & Developer Tools Modal

@@ -61,11 +61,15 @@ import { calculateCleaningScore } from './src/domain/cleaningIntelligence';
 import {
   getRemindersEnabledAsync,
   setRemindersEnabledAsync,
+  getBillRemindersEnabledAsync,
+  setBillRemindersEnabledAsync,
   requestNotificationPermissionAsync,
   sendInstantTestNotificationAsync,
   cancelAllCareNotificationsAsync,
+  cancelAllBillNotificationsAsync,
+  syncBillNotificationsAsync,
   updateAppBadgeCountAsync,
-  syncOverdueNotificationAsync,
+  addNotificationResponseListener,
 } from './src/services/notificationService';
 
 // ── Types ─────────────────────────────────────────────────────
@@ -117,6 +121,8 @@ function MainApp() {
   });
   const [isRefreshing, setIsRefreshing]               = useState(false);
   const [remindersEnabled, setRemindersEnabled]       = useState(true);
+  const [billRemindersEnabled, setBillRemindersEnabled] = useState(true);
+  const [pendingNotificationTarget, setPendingNotificationTarget] = useState<'bill' | 'care' | null>(null);
 
   // ── Modal states ──
   const [isAddBillOpen, setIsAddBillOpen]             = useState(false);
@@ -176,6 +182,7 @@ function MainApp() {
     const bootstrap = async () => {
       try {
         getRemindersEnabledAsync().then(setRemindersEnabled).catch(() => {});
+        getBillRemindersEnabledAsync().then(setBillRemindersEnabled).catch(() => {});
         const savedConsumer = await loadStoredConsumerNumber();
         if (savedConsumer) {
           setConsumerNumber(savedConsumer);
@@ -270,11 +277,42 @@ function MainApp() {
     return getOverdueCareTasksCount(cleanings, profile.lastCleanedDate);
   }, [cleanings, profile.lastCleanedDate]);
 
-  // ── Sync app launcher icon badge & overdue notification ───────
+  // ── Sync app launcher icon badge with overdue care count ──────
   React.useEffect(() => {
     updateAppBadgeCountAsync(overdueCareCount);
-    syncOverdueNotificationAsync(overdueCareCount);
   }, [overdueCareCount]);
+
+  // ── Sync start-of-month & month-end bill reminders ───────────
+  useEffect(() => {
+    if (isInitializing || !consumerNumber) return;
+    syncBillNotificationsAsync(bills, { requestPermissionOnFirstRun: true }).catch((err) => {
+      console.warn('Failed to sync monthly bill reminders:', err);
+    });
+  }, [bills, billRemindersEnabled, isInitializing, consumerNumber]);
+
+  // ── Handle notification taps (Care alert or Add Bill alert) ───
+  useEffect(() => {
+    const sub = addNotificationResponseListener({
+      onTapCare: () => setPendingNotificationTarget('care'),
+      onTapBill: () => setPendingNotificationTarget('bill'),
+    });
+    return () => {
+      sub?.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isInitializing || isConsumerModalOpen || !consumerNumber || !pendingNotificationTarget) {
+      return;
+    }
+    if (pendingNotificationTarget === 'bill') {
+      setActiveTab('bills');
+      setIsAddBillOpen(true);
+    } else if (pendingNotificationTarget === 'care') {
+      setActiveTab('care');
+    }
+    setPendingNotificationTarget(null);
+  }, [isInitializing, isConsumerModalOpen, consumerNumber, pendingNotificationTarget]);
 
   const handleRefresh = useCallback(async () => {
     setIsRefreshing(true);
@@ -343,12 +381,16 @@ function MainApp() {
   };
 
   const handleNotificationPress = useCallback(async () => {
-    const isEnabled = await getRemindersEnabledAsync();
+    const [careEnabled, billEnabled] = await Promise.all([
+      getRemindersEnabledAsync(),
+      getBillRemindersEnabledAsync(),
+    ]);
+    const isEnabled = careEnabled || billEnabled;
     Alert.alert(
       'Notifications 🔔',
       isEnabled
-        ? 'Solar maintenance alerts are active. You will receive notifications when maintenance is due.'
-        : 'Solar maintenance alerts are currently stopped.',
+        ? 'Monthly bill reminders (1st & month-end) and solar maintenance alerts are active.'
+        : 'Monthly bill and solar maintenance notifications are currently stopped.',
       [
         {
           text: 'Show notification',
@@ -373,10 +415,17 @@ function MainApp() {
           style: isEnabled ? 'destructive' : 'default',
           onPress: async () => {
             if (isEnabled) {
-              await setRemindersEnabledAsync(false);
+              await Promise.all([
+                setRemindersEnabledAsync(false),
+                setBillRemindersEnabledAsync(false),
+              ]);
               setRemindersEnabled(false);
-              await cancelAllCareNotificationsAsync();
-              Alert.alert('Notifications Stopped', 'Solar maintenance notifications have been stopped.');
+              setBillRemindersEnabled(false);
+              await Promise.all([
+                cancelAllCareNotificationsAsync(),
+                cancelAllBillNotificationsAsync(),
+              ]);
+              Alert.alert('Notifications Stopped', 'Bill and solar maintenance notifications have been stopped.');
             } else {
               const granted = await requestNotificationPermissionAsync();
               if (!granted) {
@@ -386,17 +435,22 @@ function MainApp() {
                 );
                 return;
               }
-              await setRemindersEnabledAsync(true);
+              await Promise.all([
+                setRemindersEnabledAsync(true),
+                setBillRemindersEnabledAsync(true),
+              ]);
               setRemindersEnabled(true);
+              setBillRemindersEnabled(true);
+              await syncBillNotificationsAsync(bills);
               await sendInstantTestNotificationAsync();
-              Alert.alert('Notifications Started 🔔', 'Solar maintenance notifications are now active.');
+              Alert.alert('Notifications Started 🔔', 'Monthly bill and solar maintenance notifications are now active.');
             }
           },
         },
         { text: 'Cancel', style: 'cancel' },
       ]
     );
-  }, []);
+  }, [bills]);
 
   // Safe-area insets
   const topInset = Math.max(insets.top, RNStatusBar.currentHeight ?? 0);
@@ -426,7 +480,7 @@ function MainApp() {
         onSettingsPress={() => setActiveTab('settings')}
         onConsumerPress={() => setIsConsumerModalOpen(true)}
         onNotificationPress={handleNotificationPress}
-        remindersEnabled={remindersEnabled}
+        remindersEnabled={remindersEnabled || billRemindersEnabled}
       />
 
       {/* Main content */}
@@ -476,7 +530,14 @@ function MainApp() {
         {activeTab === 'settings' && (
           <SettingsScreen
             profile={profile}
+            bills={bills}
             syncStatus={syncStatus}
+            remindersEnabled={remindersEnabled}
+            billRemindersEnabled={billRemindersEnabled}
+            onNotificationPrefsChange={(careOn, billOn) => {
+              setRemindersEnabled(careOn);
+              setBillRemindersEnabled(billOn);
+            }}
             onProfileSave={handleSaveProfile}
             onDataRefresh={loadAll}
             onSwitchConsumer={() => setIsConsumerModalOpen(true)}
