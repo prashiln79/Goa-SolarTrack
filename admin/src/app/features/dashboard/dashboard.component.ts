@@ -77,6 +77,21 @@ import { DeleteConsumerModalComponent } from '../../shared/delete-consumer-modal
       </div>
     </div>
 
+    @if (adminService.pendingCount() > 0) {
+      <div
+        class="alert alert-warning"
+        style="margin-bottom: 20px; display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;"
+      >
+        <div>
+          <strong>{{ adminService.pendingCount() }} uploaded bill(s) waiting for manual review.</strong>
+          Some users uploaded images, scanned PDFs, or bills that the mobile PDF parser could not read automatically.
+        </div>
+        <a routerLink="/pending-bills" class="btn btn-primary btn-sm">
+          Review Pending Bills
+        </a>
+      </div>
+    }
+
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">Consumers ({{ filteredConsumers().length }})</h2>

@@ -14,6 +14,8 @@ import {
   ConsumerSummary,
   FlatBillRow,
   FlatCleaningRow,
+  PendingBillStatus,
+  PendingBillUpload,
   SolarBill,
   SystemProfile,
   calculateCareSchedule,
@@ -24,9 +26,20 @@ import {
   toCsvCell,
 } from './solar.models';
 
+export interface LoadedPendingFile {
+  base64: string;
+  mimeType: string;
+  blob: Blob;
+  objectUrl: string;
+}
+
 @Injectable({ providedIn: 'root' })
 export class SolarAdminService {
   readonly consumers = signal<ConsumerSummary[]>([]);
+  readonly pendingUploads = signal<PendingBillUpload[]>([]);
+  readonly pendingCount = computed(
+    () => this.pendingUploads().filter((u) => u.status === 'pending').length
+  );
   readonly loading = signal<boolean>(false);
   readonly mutating = signal<boolean>(false);
   readonly error = signal<string | null>(null);
@@ -173,6 +186,12 @@ export class SolarAdminService {
 
       summaries.sort((a, b) => (b.profile.updatedAt ?? 0) - (a.profile.updatedAt ?? 0));
       this.consumers.set(summaries);
+
+      // Load pending unparsed bill uploads concurrently/safely so sidebar & dashboard badges stay fresh
+      await this.loadPendingUploads().catch((pendingErr) => {
+        console.warn('[Pending uploads load warning]', pendingErr);
+      });
+
       this.connectionStatus.set({
         connected: true,
         lastChecked: new Date(),
@@ -347,7 +366,7 @@ export class SolarAdminService {
     }
   }
 
-  async saveBill(consumerNumber: string, rawBill: Partial<SolarBill>): Promise<void> {
+  async saveBill(consumerNumber: string, rawBill: Partial<SolarBill>): Promise<string> {
     const cNum = consumerNumber.trim();
     this.mutating.set(true);
     try {
@@ -401,6 +420,7 @@ export class SolarAdminService {
         needsReview: Boolean(rawBill.needsReview),
         notes: rawBill.notes?.trim() || undefined,
         source: rawBill.source || 'manual',
+        sourceDocId: rawBill.sourceDocId?.trim() || undefined,
         createdAt: rawBill.createdAt || now,
         updatedAt: now,
       };
@@ -410,6 +430,7 @@ export class SolarAdminService {
         cleanForFirestore(bill as unknown as Record<string, unknown>)
       );
       await this.loadConsumerByNumber(cNum);
+      return bill.id;
     } finally {
       this.mutating.set(false);
     }
@@ -617,5 +638,202 @@ export class SolarAdminService {
     ];
     const stamp = new Date().toISOString().slice(0, 10);
     downloadFile(`${filenamePrefix}-${stamp}.csv`, lines.join('\n'), 'text/csv;charset=utf-8');
+  }
+
+  // ── Pending Unparsed Bill Queue (Manual Admin Review) ────────────────────────
+
+  async loadPendingUploads(): Promise<PendingBillUpload[]> {
+    const snap = await getDocs(collection(firestoreDb, 'pending_bill_uploads'));
+    const uploads: PendingBillUpload[] = snap.docs.map((d) => {
+      const data = d.data() as Partial<PendingBillUpload>;
+      return {
+        id: data.id || d.id,
+        consumerNumber: (data.consumerNumber || 'unknown').trim(),
+        consumerName: data.consumerName,
+        fileName: data.fileName || 'uploaded-bill',
+        mimeType: data.mimeType || 'application/octet-stream',
+        fileSizeBytes: Number(data.fileSizeBytes) || 0,
+        fileBase64: data.fileBase64,
+        chunkCount: Number(data.chunkCount) || 0,
+        failureReason: data.failureReason || 'PDF parser could not extract bill readings.',
+        diagnostics: data.diagnostics,
+        extractedTextSample: data.extractedTextSample,
+        partialData: data.partialData,
+        status: data.status || 'pending',
+        createdAt: Number(data.createdAt) || Date.now(),
+        updatedAt: Number(data.updatedAt) || Number(data.createdAt) || Date.now(),
+        resolvedAt: data.resolvedAt ? Number(data.resolvedAt) : undefined,
+        resolvedBillId: data.resolvedBillId,
+      };
+    });
+
+    uploads.sort((a, b) => {
+      if (a.status === 'pending' && b.status !== 'pending') return -1;
+      if (a.status !== 'pending' && b.status === 'pending') return 1;
+      return b.createdAt - a.createdAt;
+    });
+    this.pendingUploads.set(uploads);
+    return uploads;
+  }
+
+  async loadPendingUploadFile(upload: PendingBillUpload): Promise<LoadedPendingFile> {
+    let base64 = upload.fileBase64 || '';
+    if (!base64 && upload.chunkCount > 0) {
+      const chunkSnap = await getDocs(
+        collection(firestoreDb, 'pending_bill_uploads', upload.id, 'chunks')
+      );
+      const sorted = [...chunkSnap.docs].sort((a, b) => {
+        const idxA = Number(a.data()['index']);
+        const idxB = Number(b.data()['index']);
+        if (!Number.isNaN(idxA) && !Number.isNaN(idxB)) {
+          return idxA - idxB;
+        }
+        return a.id.localeCompare(b.id);
+      });
+      base64 = sorted.map((d) => String(d.data()['data'] || '')).join('');
+    }
+
+    if (!base64) {
+      throw new Error('Attached file binary was not found in Firestore for this upload.');
+    }
+
+    const cleanBase64 = base64.replace(/\s+/g, '');
+    const binaryStr = atob(cleanBase64);
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) {
+      bytes[i] = binaryStr.charCodeAt(i);
+    }
+
+    const mimeType = upload.mimeType || 'application/octet-stream';
+    const blob = new Blob([bytes], { type: mimeType });
+    const objectUrl = URL.createObjectURL(blob);
+    return { base64: cleanBase64, mimeType, blob, objectUrl };
+  }
+
+  async downloadPendingUploadFile(upload: PendingBillUpload): Promise<void> {
+    const loaded = await this.loadPendingUploadFile(upload);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = loaded.objectUrl;
+      anchor.download = upload.fileName || 'uploaded-bill';
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } finally {
+      setTimeout(() => URL.revokeObjectURL(loaded.objectUrl), 1500);
+    }
+  }
+
+  async resolvePendingUpload(
+    upload: PendingBillUpload,
+    targetConsumerNumber: string,
+    rawBill: Partial<SolarBill>
+  ): Promise<void> {
+    const cNum = targetConsumerNumber.trim();
+    if (!cNum || cNum.toLowerCase() === 'unknown') {
+      throw new Error('Please enter a valid Consumer Number before saving this bill.');
+    }
+
+    this.mutating.set(true);
+    try {
+      const now = Date.now();
+      // Ensure consumer profile exists so the added bill appears under Consumers
+      const profileRef = doc(firestoreDb, 'solar', cNum);
+      const existingSnap = await getDoc(profileRef);
+      if (!existingSnap.exists()) {
+        const defaultProfile: SystemProfile = {
+          id: cNum,
+          consumerNumber: cNum,
+          systemName: upload.consumerName || `Consumer ${cNum}`,
+          capacityKw: 5.0,
+          location: 'Goa, India',
+          tariffCategory: rawBill.tariffCategory || 'LTDS-II-SOLAR',
+          installationDate: new Date().toISOString().split('T')[0],
+          settlementRateInr: 3.5,
+          updatedAt: now,
+        };
+        await setDoc(
+          profileRef,
+          cleanForFirestore(defaultProfile as unknown as Record<string, unknown>),
+          { merge: true }
+        );
+      }
+
+      const billId = await this.saveBill(cNum, {
+        ...rawBill,
+        consumerNumber: cNum,
+        source: rawBill.source || 'manual',
+        sourceDocId: upload.fileName,
+        needsReview: false,
+      });
+
+      const updates: Partial<PendingBillUpload> = {
+        status: 'added',
+        consumerNumber: cNum,
+        resolvedAt: now,
+        updatedAt: now,
+        resolvedBillId: billId,
+      };
+      await setDoc(
+        doc(firestoreDb, 'pending_bill_uploads', upload.id),
+        cleanForFirestore(updates as Record<string, unknown>),
+        { merge: true }
+      );
+
+      this.pendingUploads.set(
+        this.pendingUploads().map((item) =>
+          item.id === upload.id ? { ...item, ...updates, status: 'added' } : item
+        )
+      );
+    } finally {
+      this.mutating.set(false);
+    }
+  }
+
+  async updatePendingUploadStatus(uploadId: string, status: PendingBillStatus): Promise<void> {
+    this.mutating.set(true);
+    try {
+      const now = Date.now();
+      const updates: Partial<PendingBillUpload> = {
+        status,
+        updatedAt: now,
+        ...(status !== 'pending' ? { resolvedAt: now } : {}),
+      };
+      await setDoc(
+        doc(firestoreDb, 'pending_bill_uploads', uploadId),
+        cleanForFirestore(updates as Record<string, unknown>),
+        { merge: true }
+      );
+      this.pendingUploads.set(
+        this.pendingUploads().map((item) =>
+          item.id === uploadId ? { ...item, ...updates, status } : item
+        )
+      );
+    } finally {
+      this.mutating.set(false);
+    }
+  }
+
+  async deletePendingUpload(uploadId: string): Promise<void> {
+    this.mutating.set(true);
+    try {
+      const chunkSnap = await getDocs(
+        collection(firestoreDb, 'pending_bill_uploads', uploadId, 'chunks')
+      );
+      const refs = [
+        ...chunkSnap.docs.map((d) => d.ref),
+        doc(firestoreDb, 'pending_bill_uploads', uploadId),
+      ];
+      for (let i = 0; i < refs.length; i += 450) {
+        const batch = writeBatch(firestoreDb);
+        for (const ref of refs.slice(i, i + 450)) {
+          batch.delete(ref);
+        }
+        await batch.commit();
+      }
+      this.pendingUploads.set(this.pendingUploads().filter((item) => item.id !== uploadId));
+    } finally {
+      this.mutating.set(false);
+    }
   }
 }

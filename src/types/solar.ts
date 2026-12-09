@@ -245,6 +245,60 @@ export interface PaybackAnalysis {
 }
 
 // ------------------------------------
+// Pending Manual Bill Uploads (Admin Fallback)
+// ------------------------------------
+export type PendingBillStatus = 'pending' | 'added' | 'dismissed';
+
+export interface PendingBillDiagnostics {
+  isPdf?: boolean;
+  isEncrypted?: boolean;
+  isScannedOrImageOnly?: boolean;
+  isGoaElectricityBill?: boolean;
+  fieldsDetected?: number;
+  textExtractionLength?: number;
+  warnings?: string[];
+  error?: string;
+}
+
+export interface PendingBillPartialData {
+  consumerNumber?: string;
+  consumerName?: string;
+  periodLabel?: string;
+  billingMonth?: number;
+  billingYear?: number;
+  billDate?: string;
+  dueDate?: string;
+  importKwh?: number;
+  exportKwh?: number;
+  netPayableInr?: number;
+  fixedChargesInr?: number;
+  energyChargesInr?: number;
+  bankedUnitsEndOfMonth?: number;
+}
+
+export interface PendingBillUpload {
+  id: string;
+  consumerNumber: string;
+  consumerName?: string;
+  fileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  /** Inline base64 content when <= 600,000 chars; otherwise stored in chunks subcollection */
+  fileBase64?: string;
+  /** Number of 550,000-char chunks in pending_bill_uploads/{id}/chunks (0 when stored inline) */
+  chunkCount: number;
+  failureReason: string;
+  diagnostics?: PendingBillDiagnostics;
+  extractedTextSample?: string;
+  partialData?: PendingBillPartialData;
+  status: PendingBillStatus;
+  createdAt: number;
+  updatedAt: number;
+  resolvedAt?: number;
+  resolvedBillId?: string;
+}
+
+// ------------------------------------
 // Intelligent Bill & Solar Analysis
 // ------------------------------------
 export type {

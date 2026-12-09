@@ -16,6 +16,7 @@ export interface ParseDiagnostics {
   isScannedOrImageOnly: boolean;
   isGoaElectricityBill: boolean;
   textExtractionLength: number;
+  extractedTextSample?: string;
 }
 
 export interface ParsedBillData {
@@ -1045,6 +1046,7 @@ export function parseBillPdf(rawPdfContent: string): ParsedBillData {
       parsed.diagnostics.isPdf = isPdf;
       parsed.diagnostics.isEncrypted = false;
       parsed.diagnostics.textExtractionLength = extractedText.length;
+      parsed.diagnostics.extractedTextSample = extractedText.slice(0, 4000);
     }
 
     return parsed;

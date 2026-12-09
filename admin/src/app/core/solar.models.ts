@@ -130,6 +130,55 @@ export interface FlatCleaningRow {
   event: CleaningEvent;
 }
 
+export type PendingBillStatus = 'pending' | 'added' | 'dismissed';
+
+export interface PendingBillDiagnostics {
+  isPdf?: boolean;
+  isEncrypted?: boolean;
+  isScannedOrImageOnly?: boolean;
+  isGoaElectricityBill?: boolean;
+  fieldsDetected?: number;
+  textExtractionLength?: number;
+  warnings?: string[];
+  error?: string;
+}
+
+export interface PendingBillPartialData {
+  consumerNumber?: string;
+  consumerName?: string;
+  periodLabel?: string;
+  billingMonth?: number;
+  billingYear?: number;
+  billDate?: string;
+  dueDate?: string;
+  importKwh?: number;
+  exportKwh?: number;
+  netPayableInr?: number;
+  fixedChargesInr?: number;
+  energyChargesInr?: number;
+  bankedUnitsEndOfMonth?: number;
+}
+
+export interface PendingBillUpload {
+  id: string;
+  consumerNumber: string;
+  consumerName?: string;
+  fileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  fileBase64?: string;
+  chunkCount: number;
+  failureReason: string;
+  diagnostics?: PendingBillDiagnostics;
+  extractedTextSample?: string;
+  partialData?: PendingBillPartialData;
+  status: PendingBillStatus;
+  createdAt: number;
+  updatedAt: number;
+  resolvedAt?: number;
+  resolvedBillId?: string;
+}
+
 export const CARE_TASK_DEFINITIONS = [
   { id: 'task-clean', title: 'Clean solar panels', providerTag: 'Panel wash', frequencyDays: 30, defaultInitialDays: 24 },
   { id: 'task-inverter', title: 'Check inverter', providerTag: 'Inverter check', frequencyDays: 60, defaultInitialDays: 14 },

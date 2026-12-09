@@ -14,6 +14,7 @@ import {
   setDoc,
   deleteDoc,
   getDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import {
@@ -21,6 +22,9 @@ import {
   CleaningEvent,
   SystemProfile,
   SyncStatus,
+  PendingBillUpload,
+  PendingBillDiagnostics,
+  PendingBillPartialData,
 } from '../types/solar';
 import { CANONICAL_AUGUST_2026_BILL } from '../domain/energyAccounting';
 
@@ -712,6 +716,93 @@ export async function saveSystemProfile(profile: SystemProfile, consumerNumber?:
     console.error('Profile save error:', err);
     throw err;
   }
+}
+
+// ── Pending Manual Bill Uploads (Admin Fallback) ────────────
+const PENDING_UPLOAD_INLINE_LIMIT = 600_000;
+const PENDING_UPLOAD_CHUNK_SIZE = 550_000;
+const PENDING_UPLOAD_MAX_BASE64_LENGTH = 8_400_000; // ~6 MB raw file
+
+export interface SavePendingBillUploadInput {
+  consumerNumber: string;
+  consumerName?: string;
+  fileName: string;
+  mimeType: string;
+  fileSizeBytes: number;
+  base64Data: string;
+  failureReason: string;
+  diagnostics?: PendingBillDiagnostics;
+  extractedTextSample?: string;
+  partialData?: PendingBillPartialData;
+}
+
+export async function savePendingBillUpload(
+  input: SavePendingBillUploadInput
+): Promise<PendingBillUpload> {
+  const cleanConsumer =
+    (input.consumerNumber || _activeConsumerNumber || 'unknown').trim() || 'unknown';
+  const base64 = input.base64Data.replace(/\s+/g, '');
+
+  if (!base64) {
+    throw new Error('Selected file could not be read for upload.');
+  }
+  if (base64.length > PENDING_UPLOAD_MAX_BASE64_LENGTH) {
+    throw new Error('Bill file exceeds the 6 MB upload limit. Please choose a smaller PDF or image.');
+  }
+
+  const now = Date.now();
+  const uploadId = `pending_${now}_${Math.random().toString(36).slice(2, 8)}`;
+  const useChunks = base64.length > PENDING_UPLOAD_INLINE_LIMIT;
+
+  const chunks: string[] = [];
+  if (useChunks) {
+    for (let offset = 0; offset < base64.length; offset += PENDING_UPLOAD_CHUNK_SIZE) {
+      chunks.push(base64.slice(offset, offset + PENDING_UPLOAD_CHUNK_SIZE));
+    }
+  }
+
+  const record: PendingBillUpload = {
+    id: uploadId,
+    consumerNumber: cleanConsumer,
+    consumerName: input.consumerName?.trim() || undefined,
+    fileName: input.fileName,
+    mimeType: input.mimeType || 'application/octet-stream',
+    fileSizeBytes: input.fileSizeBytes,
+    fileBase64: useChunks ? undefined : base64,
+    chunkCount: chunks.length,
+    failureReason: input.failureReason,
+    diagnostics: input.diagnostics,
+    extractedTextSample: input.extractedTextSample
+      ? input.extractedTextSample.slice(0, 4000)
+      : undefined,
+    partialData: input.partialData,
+    status: 'pending',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  if (useChunks) {
+    const CHUNKS_PER_BATCH = 4;
+    for (let start = 0; start < chunks.length; start += CHUNKS_PER_BATCH) {
+      const batch = writeBatch(db);
+      const end = Math.min(start + CHUNKS_PER_BATCH, chunks.length);
+      for (let i = start; i < end; i++) {
+        const chunkRef = doc(
+          db,
+          'pending_bill_uploads',
+          uploadId,
+          'chunks',
+          String(i).padStart(4, '0')
+        );
+        batch.set(chunkRef, { index: i, data: chunks[i] });
+      }
+      await withTimeout(batch.commit(), 25000);
+    }
+  }
+
+  const uploadRef = doc(db, 'pending_bill_uploads', uploadId);
+  await withTimeout(setDoc(uploadRef, cleanForFirestore(record)), 20000);
+  return record;
 }
 
 // ── Developer / Test Fixture Seed ─────────────────────────────

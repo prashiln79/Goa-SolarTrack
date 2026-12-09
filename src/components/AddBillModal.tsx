@@ -22,9 +22,10 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File as ExpoFile } from 'expo-file-system';
 import * as FileSystem from 'expo-file-system/legacy';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { SolarBill, SystemProfile } from '../types/solar';
+import { SolarBill, SystemProfile, PendingBillPartialData } from '../types/solar';
 import { calculateEnergyAccounting } from '../domain/energyAccounting';
-import { parseBillPdf } from '../services/billPdfParser';
+import { parseBillPdf, ParsedBillData } from '../services/billPdfParser';
+import { getActiveConsumerNumber, savePendingBillUpload } from '../services/solarStorage';
 import { COLORS, SPACING, RADIUS, FONT, SHADOW } from '../constants/theme';
 import { DateField, DatePickerModal, formatToDDMMYYYY, formatToYYYYMMDD } from './ui/DatePickerModal';
 
@@ -242,6 +243,46 @@ async function readFileAsBase64(uri: string): Promise<string> {
   }
 }
 
+const MAX_PENDING_UPLOAD_BYTES = 6 * 1024 * 1024;
+
+function inferBillMimeType(fileName: string, providedMime?: string): string {
+  const lowerName = (fileName || '').toLowerCase();
+  const lowerMime = (providedMime || '').toLowerCase();
+  if (lowerMime && lowerMime !== 'application/octet-stream') {
+    return providedMime!;
+  }
+  if (lowerName.endsWith('.pdf')) return 'application/pdf';
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) return 'image/jpeg';
+  if (lowerName.endsWith('.png')) return 'image/png';
+  if (lowerName.endsWith('.webp')) return 'image/webp';
+  if (lowerName.endsWith('.heic') || lowerName.endsWith('.heif')) return 'image/heic';
+  if (lowerName.endsWith('.txt')) return 'text/plain';
+  return 'application/octet-stream';
+}
+
+function buildPartialDataFromParsed(
+  parsed: ParsedBillData | null,
+  fallbackConsumer: string,
+  consumerName?: string
+): PendingBillPartialData | undefined {
+  if (!parsed && !fallbackConsumer && !consumerName) return undefined;
+  return {
+    consumerNumber: parsed?.consumerNumber || fallbackConsumer || undefined,
+    consumerName: consumerName || undefined,
+    periodLabel: parsed?.periodLabel,
+    billingMonth: parsed?.periodMonth,
+    billingYear: parsed?.periodYear,
+    billDate: parsed?.billDate,
+    dueDate: parsed?.dueDate,
+    importKwh: parsed?.importKwh,
+    exportKwh: parsed?.exportKwh,
+    netPayableInr: parsed?.billAmount,
+    fixedChargesInr: parsed?.demandCharges,
+    energyChargesInr: parsed?.fppca,
+    bankedUnitsEndOfMonth: parsed?.closingCreditKwh,
+  };
+}
+
 export const AddBillModal: React.FC<AddBillModalProps> = ({
   visible,
   onClose,
@@ -258,16 +299,18 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
   const [selectedMonth, setSelectedMonth] = useState(now.getMonth()); // 0-11
   const [showMonthGrid, setShowMonthGrid] = useState(false);
 
-  // ── PDF Upload state ──
+  // ── Bill Upload state ──
   const [attachedPdf, setAttachedPdf]     = useState<{
     name: string;
     size?: number;
     uri: string;
+    mimeType?: string;
+    queuedForAdmin?: boolean;
   } | null>(null);
   const [isParsingPdf, setIsParsingPdf]   = useState(false);
-  // Inline status shown below PDF button — no Alert popups
+  // Inline status shown below upload button
   const [pdfStatus, setPdfStatus]         = useState<{
-    type: 'success' | 'info' | 'error';
+    type: 'success' | 'info' | 'warning' | 'error';
     text: string;
   } | null>(null);
   const [saveError, setSaveError]         = useState<string | null>(null);
@@ -379,7 +422,97 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
     setSelectedYear(nextY);
   };
 
-  // ── Handle PDF File Picker & Auto-Extraction ──
+  // ── Handle Any Bill File Picker, Auto-Extraction & Admin Review Fallback ──
+  const queueBillForAdminReview = async (params: {
+    assetName: string;
+    assetSize?: number;
+    assetUri: string;
+    mimeType: string;
+    base64Data: string;
+    failureReason: string;
+    parsed?: ParsedBillData | null;
+    extraMessage?: string;
+  }) => {
+    const resolvedConsumer = (
+      params.parsed?.consumerNumber ||
+      profile?.consumerNumber ||
+      getActiveConsumerNumber() ||
+      'unknown'
+    ).trim();
+
+    setAttachedPdf({
+      name: params.assetName,
+      size: params.assetSize,
+      uri: params.assetUri,
+      mimeType: params.mimeType,
+      queuedForAdmin: false,
+    });
+    setPdfStatus({
+      type: 'info',
+      text: `Uploading ${params.assetName} for manual admin entry…`,
+    });
+
+    try {
+      await savePendingBillUpload({
+        consumerNumber: resolvedConsumer,
+        consumerName: profile?.systemName,
+        fileName: params.assetName,
+        mimeType: params.mimeType,
+        fileSizeBytes: params.assetSize ?? Math.round(params.base64Data.length * 0.75),
+        base64Data: params.base64Data,
+        failureReason: params.failureReason,
+        diagnostics: params.parsed?.diagnostics
+          ? {
+              isPdf: params.parsed.diagnostics.isPdf,
+              isEncrypted: params.parsed.diagnostics.isEncrypted,
+              isScannedOrImageOnly: params.parsed.diagnostics.isScannedOrImageOnly,
+              isGoaElectricityBill: params.parsed.diagnostics.isGoaElectricityBill,
+              fieldsDetected: params.parsed.diagnostics.fieldsDetected,
+              textExtractionLength: params.parsed.diagnostics.textExtractionLength,
+              warnings: params.parsed.diagnostics.warnings,
+              error: params.parsed.diagnostics.error,
+            }
+          : undefined,
+        extractedTextSample: params.parsed?.diagnostics?.extractedTextSample,
+        partialData: buildPartialDataFromParsed(
+          params.parsed ?? null,
+          resolvedConsumer,
+          profile?.systemName
+        ),
+      });
+
+      setAttachedPdf({
+        name: params.assetName,
+        size: params.assetSize,
+        uri: params.assetUri,
+        mimeType: params.mimeType,
+        queuedForAdmin: true,
+      });
+      setPdfStatus({
+        type: 'warning',
+        text:
+          params.extraMessage ||
+          `Sent to Admin Review — we couldn't auto-read "${params.assetName}", so it's been queued for manual reading & entry. You can also enter values manually below.`,
+      });
+      Alert.alert(
+        'Sent for Admin Review',
+        `Your bill (${params.assetName}) has been uploaded to the admin portal for manual reading and entry.\n\nIf you know the readings, you can also enter them manually below and tap Save.`,
+        [{ text: 'OK' }]
+      );
+    } catch (uploadErr: any) {
+      console.warn('[queueBillForAdminReview]', uploadErr);
+      setPdfStatus({
+        type: 'error',
+        text: `Could not upload "${params.assetName}" for admin review (${uploadErr?.message || 'network error'}). Please check your connection or enter readings manually below.`,
+      });
+      Alert.alert(
+        'Upload Failed',
+        `Could not upload the file to the admin queue (${uploadErr?.message || 'network error'}). Please check your internet connection or enter the readings manually.`,
+        [{ text: 'OK' }]
+      );
+    }
+  };
+
   const handlePickPdf = async () => {
     try {
       setPdfStatus(null);
@@ -387,7 +520,7 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
       setIsParsingPdf(true);
 
       const result = await DocumentPicker.getDocumentAsync({
-        type: ['application/pdf', 'application/x-pdf', '*/*'],
+        type: ['application/pdf', 'application/x-pdf', 'image/*', '*/*'],
         copyToCacheDirectory: true,
       });
 
@@ -397,36 +530,62 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
       }
 
       const asset = result.assets[0];
-
-      // Validate that selected file is indeed a PDF
+      const mimeType = inferBillMimeType(asset.name, asset.mimeType);
       const isPdf =
-        asset.name.toLowerCase().endsWith('.pdf') ||
-        (asset.mimeType && asset.mimeType.toLowerCase().includes('pdf'));
+        mimeType === 'application/pdf' ||
+        asset.name.toLowerCase().endsWith('.pdf');
 
-      if (!isPdf) {
+      if (asset.size && asset.size > MAX_PENDING_UPLOAD_BYTES) {
+        setPdfStatus({
+          type: 'error',
+          text: `"${asset.name}" is larger than 6 MB. Please upload a smaller PDF or compressed photo.`,
+        });
         Alert.alert(
-          'PDF Required',
-          'The selected file does not appear to be a PDF (.pdf). Please select your Goa electricity bill PDF.'
+          'File Too Large',
+          'Bill files must be 6 MB or smaller so they can be uploaded reliably for review.'
         );
         setIsParsingPdf(false);
         return;
       }
 
-      setAttachedPdf({ name: asset.name, size: asset.size, uri: asset.uri });
+      setAttachedPdf({
+        name: asset.name,
+        size: asset.size,
+        uri: asset.uri,
+        mimeType,
+        queuedForAdmin: false,
+      });
       setPdfStatus({ type: 'info', text: `Reading ${asset.name}…` });
 
-      // Read raw PDF bytes via robust Base64 pipeline (supports both native FileSystem and fetch fallback)
+      let base64Data = '';
       let rawText = '';
       try {
-        const base64Data = await readFileAsBase64(asset.uri);
-        rawText = decodeBase64ToBinaryString(base64Data);
+        base64Data = await readFileAsBase64(asset.uri);
       } catch (readErr: any) {
-        // If reading fails just attach the PDF without auto-fill
-        console.warn('[PDF read error]', readErr);
-        setPdfStatus({ type: 'info', text: `📄 ${asset.name} attached — enter values manually.` });
+        console.warn('[Bill file read error]', readErr);
+        setPdfStatus({
+          type: 'error',
+          text: `Could not read "${asset.name}" from device storage. Please pick another file or enter values manually.`,
+        });
         setIsParsingPdf(false);
         return;
       }
+
+      // Any non-PDF file (photo, screenshot, scanned image, document) goes straight to Admin Review
+      if (!isPdf) {
+        await queueBillForAdminReview({
+          assetName: asset.name,
+          assetSize: asset.size,
+          assetUri: asset.uri,
+          mimeType,
+          base64Data,
+          failureReason: `Non-PDF bill uploaded (${mimeType}). Requires manual admin reading.`,
+        });
+        setIsParsingPdf(false);
+        return;
+      }
+
+      rawText = decodeBase64ToBinaryString(base64Data);
 
       // Parse extracted text and fill form fields safely
       const parsed = parseBillPdf(rawText);
@@ -496,19 +655,28 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
         fieldsDetected++;
       }
 
-      if (fieldsDetected === 0) {
-        setAttachedPdf(null);
-        const errorDetail = diagnostics?.isScannedOrImageOnly
-          ? 'This PDF appears to be a scanned image or photo without selectable digital text.\n\nPlease upload an official digital PDF downloaded from the Goa Electricity Department portal, or enter your readings manually.'
+      // Parser failure or unreadable/scanned PDF -> upload raw bill to Admin Review
+      const missingCoreSolarReadings =
+        parsed.importKwh === undefined && parsed.exportKwh === undefined;
+      if (fieldsDetected === 0 || !diagnostics?.success || missingCoreSolarReadings) {
+        const reason = diagnostics?.isScannedOrImageOnly
+          ? 'Scanned or image-only PDF without digital text layer.'
+          : diagnostics?.isEncrypted
+          ? 'Password-protected / encrypted PDF.'
           : diagnostics?.error ||
-            'This document does not contain recognizable Goa Electricity Department (EDG) bill data.\n\nPlease check the file or enter your readings manually.';
+            (missingCoreSolarReadings
+              ? 'Partial parse only — could not extract Grid Import / Export meter readings.'
+              : 'PDF parser could not extract bill fields.');
 
-        setPdfStatus({
-          type: 'error',
-          text: `⚠️ Not a valid EDG bill: ${diagnostics?.error || 'No bill data detected'}.`,
+        await queueBillForAdminReview({
+          assetName: asset.name,
+          assetSize: asset.size,
+          assetUri: asset.uri,
+          mimeType,
+          base64Data,
+          failureReason: reason,
+          parsed,
         });
-
-        Alert.alert('Invalid Bill Document', errorDetail, [{ text: 'OK' }]);
         setIsParsingPdf(false);
         return;
       }
@@ -884,7 +1052,7 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
             keyboardShouldPersistTaps="handled"
           >
 
-            {/* ── 1. PDF UPLOAD CARD ── */}
+            {/* ── 1. BILL UPLOAD CARD ── */}
             {!attachedPdf ? (
               <TouchableOpacity
                 id="btn-upload-bill-pdf"
@@ -898,12 +1066,12 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.uploadTitle}>
-                    {isParsingPdf ? 'Analyzing PDF…' : 'Upload Bill (PDF)'}
+                    {isParsingPdf ? 'Processing Bill…' : 'Upload Any Bill (PDF / Image)'}
                   </Text>
                   <Text style={styles.uploadSub}>
                     {isParsingPdf
-                      ? 'Extracting meter readings and charges…'
-                      : 'Auto-fill readings directly from your electricity bill'}
+                      ? 'Extracting readings or preparing admin review…'
+                      : 'Auto-fills digital PDFs, or sends photos/unparsed files to Admin'}
                   </Text>
                 </View>
                 <View style={styles.uploadBadge}>
@@ -918,22 +1086,42 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
                 </View>
               </TouchableOpacity>
             ) : (
-              <View style={styles.attachedCard}>
+              <View
+                style={[
+                  styles.attachedCard,
+                  attachedPdf.queuedForAdmin && {
+                    backgroundColor: `${COLORS.warning}14`,
+                    borderColor: `${COLORS.warning}55`,
+                  },
+                ]}
+              >
                 <View style={styles.attachedLeft}>
-                  <Ionicons name="document-attach" size={22} color={COLORS.success} />
+                  <Ionicons
+                    name={attachedPdf.queuedForAdmin ? 'time-outline' : 'document-attach'}
+                    size={22}
+                    color={attachedPdf.queuedForAdmin ? COLORS.goldDim : COLORS.success}
+                  />
                   <View style={{ flex: 1 }}>
                     <Text style={styles.attachedName} numberOfLines={1}>
                       {attachedPdf.name}
                     </Text>
-                    <Text style={styles.attachedStatus}>
+                    <Text
+                      style={[
+                        styles.attachedStatus,
+                        attachedPdf.queuedForAdmin && { color: COLORS.goldDim },
+                      ]}
+                    >
                       {attachedPdf.size ? `${(attachedPdf.size / 1024).toFixed(0)} KB · ` : ''}
-                      Bill Attached & Extracted
+                      {attachedPdf.queuedForAdmin ? 'Sent to Admin Review' : 'Bill Attached & Extracted'}
                     </Text>
                   </View>
                 </View>
                 <TouchableOpacity
                   id="btn-remove-pdf"
-                  onPress={() => setAttachedPdf(null)}
+                  onPress={() => {
+                    setAttachedPdf(null);
+                    setPdfStatus(null);
+                  }}
                   style={styles.removePdfBtn}
                 >
                   <Ionicons name="close-circle" size={20} color={COLORS.textMuted} />
@@ -941,18 +1129,20 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
               </View>
             )}
 
-            {/* ── PDF inline status (no Alert popups) ── */}
+            {/* ── Upload inline status ── */}
             {pdfStatus && (
               <View
                 style={[
                   styles.pdfStatusBar,
                   pdfStatus.type === 'success' && { backgroundColor: '#064e3b22', borderColor: COLORS.success },
+                  pdfStatus.type === 'warning' && { backgroundColor: '#f59e0b16', borderColor: COLORS.warning },
                   pdfStatus.type === 'error'   && { backgroundColor: '#7f1d1d22', borderColor: '#ef4444' },
                 ]}
               >
                 <Text style={[
                   styles.pdfStatusText,
                   pdfStatus.type === 'success' && { color: COLORS.success },
+                  pdfStatus.type === 'warning' && { color: COLORS.goldDim },
                   pdfStatus.type === 'error'   && { color: '#ef4444' },
                 ]}>
                   {pdfStatus.text}

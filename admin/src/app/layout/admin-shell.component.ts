@@ -30,6 +30,14 @@ import { SolarAdminService } from '../core/solar-admin.service';
             <span>All Monthly Bills</span>
             <span class="nav-count">{{ adminService.kpis().totalBills }}</span>
           </a>
+          <a routerLink="/pending-bills" routerLinkActive="active" class="nav-item">
+            <span>Pending Bill Uploads</span>
+            @if (adminService.pendingCount() > 0) {
+              <span class="badge badge-warning">{{ adminService.pendingCount() }}</span>
+            } @else {
+              <span class="nav-count">0</span>
+            }
+          </a>
           <a routerLink="/maintenance" routerLinkActive="active" class="nav-item">
             <span>Maintenance & Care</span>
             @if (adminService.kpis().totalOverdueTasks > 0) {
