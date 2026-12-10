@@ -337,6 +337,10 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
   const [fppca, setFppca]                 = useState('');
   const [rebate, setRebate]               = useState('');
   const [notes, setNotes]                 = useState('');
+  const [sanctionedLoadKw, setSanctionedLoadKw]     = useState<number | null>(null);
+  const [recordedDemandKw, setRecordedDemandKw]     = useState<number | null>(null);
+  const [billedDemandKw, setBilledDemandKw]         = useState<number | null>(null);
+  const [penalDemandCharges, setPenalDemandCharges] = useState<number | null>(null);
 
   const [showBillDatePicker, setShowBillDatePicker] = useState(false);
   const [showDueDatePicker, setShowDueDatePicker]   = useState(false);
@@ -381,6 +385,10 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
     setFppca('');
     setRebate('');
     setNotes('');
+    setSanctionedLoadKw(null);
+    setRecordedDemandKw(null);
+    setBilledDemandKw(null);
+    setPenalDemandCharges(null);
     setShowBillDatePicker(false);
     setShowDueDatePicker(false);
 
@@ -654,6 +662,10 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
         setRebate(String(parsed.rebate));
         fieldsDetected++;
       }
+      setSanctionedLoadKw(parsed.sanctionedLoadKw ?? null);
+      setRecordedDemandKw(parsed.recordedDemandKw ?? null);
+      setBilledDemandKw(parsed.billedDemandKw ?? null);
+      setPenalDemandCharges(parsed.penalDemandCharges ?? null);
 
       // Parser failure or unreadable/scanned PDF -> upload raw bill to Admin Review
       const missingCoreSolarReadings =
@@ -727,10 +739,23 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
       }
 
       const periodNote = parsed.periodLabel ? ` (${parsed.periodLabel})` : '';
-      setPdfStatus({
-        type: 'success',
-        text: `✅ ${fieldsDetected} fields auto-filled${periodNote} — please review below.`,
-      });
+      const demandVal = parsed.recordedDemandKw ?? parsed.billedDemandKw;
+      const hasParsedLoadBreach =
+        parsed.sanctionedLoadKw !== undefined &&
+        demandVal !== undefined &&
+        demandVal > parsed.sanctionedLoadKw;
+
+      if (hasParsedLoadBreach && parsed.sanctionedLoadKw !== undefined && demandVal !== undefined) {
+        setPdfStatus({
+          type: 'warning',
+          text: `⚠️ ${fieldsDetected} fields filled${periodNote} — Load breach detected: ${demandVal.toFixed(2)} kW exceeded ${parsed.sanctionedLoadKw.toFixed(2)} kW sanctioned limit.`,
+        });
+      } else {
+        setPdfStatus({
+          type: 'success',
+          text: `✅ ${fieldsDetected} fields auto-filled${periodNote} — please review below.`,
+        });
+      }
     } catch (err: any) {
       console.warn('[handlePickPdf]', err);
       const msg = err?.message ?? 'Could not open document picker.';
@@ -950,6 +975,10 @@ export const AddBillModal: React.FC<AddBillModalProps> = ({
       billNumber: cleanBillNum || undefined,
       dueDate: dueDate.trim() ? formatToYYYYMMDD(dueDate.trim()) : undefined,
       demandCharges: parsedDemand ?? undefined,
+      sanctionedLoadKw: sanctionedLoadKw ?? undefined,
+      recordedDemandKw: recordedDemandKw ?? undefined,
+      billedDemandKw: billedDemandKw ?? undefined,
+      penalDemandCharges: penalDemandCharges ?? undefined,
       fppca: parsedFppca ?? undefined,
       rebate: parsedRebate ?? undefined,
       notes: notes.trim() || undefined,

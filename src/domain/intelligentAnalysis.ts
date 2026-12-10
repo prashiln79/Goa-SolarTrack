@@ -4,6 +4,7 @@
 // ============================================================
 
 import { SolarBill, SystemProfile, CareAssessment } from '../types/solar';
+import { assessBillAnomaly } from './billAnomaly';
 
 export type BillHealthStatus = 'lower' | 'normal' | 'higher' | 'insufficient_data';
 export type SolarHealthStatus = 'good' | 'normal' | 'lower' | 'insufficient_data';
@@ -174,8 +175,17 @@ export function analyzeIntelligentPerformance(
     // We have at least 2 bills to compare
     const absAmtPct = Math.abs(amountChangePct ?? 0);
     const absConsPct = Math.abs(consumptionChangePct ?? 0);
+    const anomaly = assessBillAnomaly(
+      latestBill,
+      [...sorted].slice(0, sorted.length - 1).reverse()
+    );
 
-    if ((amountChangePct ?? 0) >= 15 || (consumptionChangePct ?? 0) >= 18) {
+    if (anomaly.kind === 'load_breach' || anomaly.kind === 'demand_spike') {
+      billStatus = 'higher';
+      billStatusLabel = anomaly.title;
+      billSummary = `Your electricity bill is ₹${Math.round(currentAmount).toLocaleString('en-IN')}${amountChangePct !== null ? `, up ${amountChangePct}% from ${prevBill.period}` : ''}.`;
+      billExplanation = anomaly.detail;
+    } else if ((amountChangePct ?? 0) >= 15 || (consumptionChangePct ?? 0) >= 18) {
       billStatus = 'higher';
       billStatusLabel = 'Higher than usual';
       billSummary = `Your electricity bill is ₹${Math.round(currentAmount).toLocaleString('en-IN')}, up ${amountChangePct}% from ${prevBill.period}.`;
@@ -301,12 +311,24 @@ export function analyzeIntelligentPerformance(
   let actionRecommendation = 'Your rooftop solar system and electricity usage are balanced.';
   let actionType: 'cleaning' | 'consumption' | 'inverter' | 'none' = 'none';
 
+  const latestAnomaly =
+    prevBill !== null
+      ? assessBillAnomaly(latestBill, [...sorted].slice(0, sorted.length - 1).reverse())
+      : null;
+
   if (solarStatus === 'lower' && !isMonsoon) {
     actionRequired = true;
     severity = 'warning';
     actionTitle = 'Check Solar System Output';
     actionRecommendation = 'Generation dropped significantly below seasonal baseline. Inspect panels for dirt/soiling or check inverter status.';
     actionType = careAssessment && careAssessment.daysSinceLastClean > 25 ? 'cleaning' : 'inverter';
+  } else if (latestAnomaly && (latestAnomaly.kind === 'load_breach' || latestAnomaly.kind === 'demand_spike')) {
+    actionRequired = true;
+    severity = 'warning';
+    actionTitle = latestAnomaly.title;
+    actionRecommendation =
+      'Avoid running heavy appliances simultaneously (AC, water heater, pump) so peak demand stays within your sanctioned kW load limit and avoids doubled fixed charges.';
+    actionType = 'consumption';
   } else if (billStatus === 'higher') {
     actionRequired = false;
     severity = 'info';
@@ -322,7 +344,9 @@ export function analyzeIntelligentPerformance(
 
   // 3 Concise Answers
   const billAnswer =
-    billStatus === 'higher'
+    latestAnomaly && (latestAnomaly.kind === 'load_breach' || latestAnomaly.kind === 'demand_spike')
+      ? `${latestAnomaly.title} — ${latestAnomaly.detail}`
+      : billStatus === 'higher'
       ? `Higher by ${amountChangePct}% (₹${Math.round(currentAmount).toLocaleString('en-IN')} vs ₹${Math.round(previousAmount ?? 0).toLocaleString('en-IN')}) due to higher grid consumption.`
       : billStatus === 'lower'
       ? `Lower by ${Math.abs(amountChangePct ?? 0)}% (₹${Math.round(currentAmount).toLocaleString('en-IN')}) thanks to solar offsets and banked units.`

@@ -26,6 +26,7 @@ import { Ionicons } from "@expo/vector-icons";
 import { SolarBill, SystemProfile, CareAssessment } from "../types/solar";
 import { COLORS, SPACING, RADIUS, FONT, SHADOW } from "../constants/theme";
 import { deduplicateBills } from "../services/solarStorage";
+import { assessBillAnomaly } from "../domain/billAnomaly";
 
 const MASCOT_HAPPY = require("../../assets/mascot-happy-transparent.png");
 
@@ -132,13 +133,6 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 		const sum = recentMonthlyBills.reduce((s, b) => s + (b.generationKwh ?? 0), 0);
 		return Math.round(sum / recentMonthlyBills.length);
 	}, [recentMonthlyBills]);
-
-	// Average bill amount for comparison
-	const avgBillAmount = useMemo(() => {
-		if (uniqueBills.length <= 1) return null;
-		const sum = uniqueBills.reduce((s, b) => s + b.billAmount, 0);
-		return sum / uniqueBills.length;
-	}, [uniqueBills]);
 
 	// ── Care Next Task Helper ──
 	const careNextTask = useMemo(() => {
@@ -293,20 +287,36 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 			: 100;
 	const bankedSharePct = Math.max(0, 100 - homeSharePct);
 
-	// Bill status comparison
-	let billStatusBadge = "Normal";
-	let billStatusColor = COLORS.success;
-	let billStatusBg = "#ECFDF5";
+	// Estimated annual settlement payout for banked reserve (matches AnalyticsScreen)
+	const settlementRate = profile.settlementRateInr ?? 3.5;
+	const bankedReserveKwh = latestBill.closingCreditKwh > 0 ? latestBill.closingCreditKwh : 0;
+	const estimatedPayableInr = Math.round(bankedReserveKwh * settlementRate);
 
-	if (latestBill.closingCreditKwh > 0 && latestBill.billAmount <= 300) {
-		billStatusBadge = "Credit Banked";
-		billStatusColor = COLORS.gold;
-		billStatusBg = "#FFFBEB";
-	} else if (avgBillAmount !== null && latestBill.billAmount > avgBillAmount * 1.25) {
-		billStatusBadge = "Higher";
-		billStatusColor = "#EF4444";
-		billStatusBg = "#FEF2F2";
-	}
+	// Bill status & load-breach / spike assessment (prioritize alerts over Normal/Credit Banked)
+	const billAnomaly = assessBillAnomaly(latestBill, uniqueBills.slice(1));
+	const billStatusBadge = billAnomaly.badgeLabel;
+	const billStatusColor = billAnomaly.badgeColor;
+	const billStatusBg = billAnomaly.badgeBg;
+	const prevBillForCard = uniqueBills.length > 1 ? uniqueBills[1] : null;
+	const quickAlertSubtext = billAnomaly.isAlert
+		? billAnomaly.kind === "load_breach" &&
+		  billAnomaly.recordedDemandKw !== null &&
+		  billAnomaly.sanctionedLoadKw !== null
+			? `${billAnomaly.recordedDemandKw.toFixed(1)} vs ${billAnomaly.sanctionedLoadKw.toFixed(1)} kW limit${
+					billAnomaly.billChangePct !== null && billAnomaly.billChangePct >= 25
+						? ` · +${billAnomaly.billChangePct}%`
+						: ""
+			  }`
+			: billAnomaly.demandChangePct !== null && billAnomaly.demandChangePct >= 35
+			? `Demand +${billAnomaly.demandChangePct}%${
+					billAnomaly.billChangePct !== null && billAnomaly.billChangePct >= 25
+						? ` · Bill +${billAnomaly.billChangePct}%`
+						: ""
+			  }`
+			: billAnomaly.billChangePct !== null
+			? `+${billAnomaly.billChangePct}% vs ${prevBillForCard?.period || "previous"}`
+			: billAnomaly.title
+		: null;
 
 	return (
 		<ScrollView
@@ -528,7 +538,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 					>
 						<View style={styles.distBoxHeader}>
 							<Ionicons name="home" size={13} color="#059669" />
-							<Text style={styles.distBoxLabel}>Home consumed</Text>
+							<Text style={styles.distBoxLabel} numberOfLines={1}>Home consumed</Text>
 							{selectedDistSegment === "home" && (
 								<View style={styles.activeCheckPillHome}>
 									<Ionicons name="checkmark" size={10} color="#059669" />
@@ -540,9 +550,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 								{Math.round(activeHomeConsumption)}
 								<Text style={styles.distBoxUnit}> kWh</Text>
 							</Text>
-							<Text style={styles.distBoxShareHome}>{`${homeSharePct}%`}</Text>
 						</View>
-						<Text style={styles.distBoxSubtext}>Total home electricity</Text>
+						<Text style={styles.distBoxSubtext} numberOfLines={1}>Total home electricity</Text>
 					</TouchableOpacity>
 
 					{/* Box 2: Banked Units Only */}
@@ -560,7 +569,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 					>
 						<View style={styles.distBoxHeader}>
 							<Ionicons name="grid-outline" size={13} color="#2563EB" />
-							<Text style={styles.distBoxLabel}>Banked units</Text>
+							<Text style={styles.distBoxLabel} numberOfLines={1}>Banked units</Text>
 							{selectedDistSegment === "banked" && (
 								<View style={styles.activeCheckPillBanked}>
 									<Ionicons name="checkmark" size={10} color="#2563EB" />
@@ -572,15 +581,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 								{Math.round(activeBanked)}
 								<Text style={styles.distBoxUnit}> kWh</Text>
 							</Text>
-							{activeBanked > 0 && (
-								<Text style={styles.distBoxShareExport}>{`${bankedSharePct}%`}</Text>
-							)}
 						</View>
-						<Text style={styles.distBoxSubtext}>
-							{latestBill.closingCreditKwh > 0
-								? `Total reserve: ${Math.round(latestBill.closingCreditKwh)} kWh`
+						<Text style={styles.distBoxSubtext} numberOfLines={1}>
+							{bankedReserveKwh > 0
+								? `Reserve: ${Math.round(bankedReserveKwh)} kWh`
 								: "No banked reserve"}
 						</Text>
+						<View style={styles.distBoxPayableRow}>
+							<Text style={styles.distBoxPayableLabel}>Est. payable</Text>
+							<Text style={styles.distBoxPayableText}>
+								{`₹${estimatedPayableInr.toLocaleString("en-IN")}`}
+							</Text>
+						</View>
 					</TouchableOpacity>
 				</View>
 
@@ -747,13 +759,17 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 				{/* Card 4: Latest Electricity Bill */}
 				<TouchableOpacity
 					id="btn-quick-latest-bill"
-					style={styles.quickCard}
+					style={[styles.quickCard, billAnomaly.isAlert && styles.quickCardAlert]}
 					onPress={onNavigateBills || onAddBill}
 					activeOpacity={0.7}
 				>
 					<View style={styles.quickCardTop}>
-						<View style={styles.quickIconWrapBlue}>
-							<Ionicons name="document-text" size={18} color="#2563EB" />
+						<View style={billAnomaly.isAlert ? styles.quickIconWrapRed : styles.quickIconWrapBlue}>
+							<Ionicons
+								name={billAnomaly.isAlert ? billAnomaly.iconName : "document-text"}
+								size={18}
+								color={billAnomaly.isAlert ? "#DC2626" : "#2563EB"}
+							/>
 						</View>
 						<Ionicons name="chevron-forward" size={16} color="#94A3B8" />
 					</View>
@@ -762,13 +778,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 					<Text style={styles.quickCardAmount}>
 						{`₹${Math.round(latestBill.billAmount)}`}
 					</Text>
+					{quickAlertSubtext ? (
+						<Text style={styles.quickCardAlertSub} numberOfLines={2}>
+							{quickAlertSubtext}
+						</Text>
+					) : null}
 
 					<View style={styles.quickCardFooter}>
 						<Text style={styles.quickCardPeriod} numberOfLines={1}>
 							{latestBill.period}
 						</Text>
 						<View style={[styles.statusBadge, { backgroundColor: billStatusBg }]}>
-							<Ionicons name="checkmark" size={11} color={billStatusColor} />
+							<Ionicons name={billAnomaly.iconName} size={11} color={billStatusColor} />
 							<Text style={[styles.statusBadgeText, { color: billStatusColor }]}>
 								{billStatusBadge}
 							</Text>
@@ -1122,6 +1143,7 @@ const styles = StyleSheet.create({
 		alignItems: "center",
 		gap: 6,
 		marginBottom: 4,
+		minHeight: 18,
 	},
 	distDotHome: {
 		width: 7,
@@ -1139,6 +1161,7 @@ const styles = StyleSheet.create({
 		fontSize: 12,
 		color: "#475569",
 		fontWeight: FONT.medium,
+		flexShrink: 1,
 	},
 	distBoxValRow: {
 		flexDirection: "row",
@@ -1155,21 +1178,32 @@ const styles = StyleSheet.create({
 		fontWeight: FONT.medium,
 		color: "#64748B",
 	},
-	distBoxShareHome: {
-		fontSize: 15,
-		fontWeight: FONT.bold,
-		color: "#059669",
-	},
-	distBoxShareExport: {
-		fontSize: 15,
-		fontWeight: FONT.bold,
-		color: "#2563EB",
-	},
 	distBoxSubtext: {
 		fontSize: 11,
 		color: "#64748B",
 		marginTop: 4,
 		fontWeight: FONT.medium,
+	},
+	distBoxPayableRow: {
+		flexDirection: "row",
+		justifyContent: "space-between",
+		alignItems: "baseline",
+		flexWrap: "wrap",
+		gap: 4,
+		marginTop: 7,
+		paddingTop: 6,
+		borderTopWidth: 1,
+		borderTopColor: "#DBEAFE",
+	},
+	distBoxPayableLabel: {
+		fontSize: 10.5,
+		fontWeight: FONT.medium,
+		color: "#64748B",
+	},
+	distBoxPayableText: {
+		fontSize: 12,
+		fontWeight: FONT.bold,
+		color: "#059669",
 	},
 	distCalloutBanner: {
 		flexDirection: "row",
@@ -1350,6 +1384,26 @@ const styles = StyleSheet.create({
 		justifyContent: "center",
 		alignItems: "center",
 	},
+	quickIconWrapRed: {
+		width: 32,
+		height: 32,
+		borderRadius: 16,
+		backgroundColor: "#FEE2E2",
+		justifyContent: "center",
+		alignItems: "center",
+	},
+	quickCardAlert: {
+		borderColor: "#FCA5A5",
+		backgroundColor: "#FFFDFD",
+	},
+	quickCardAlertSub: {
+		fontSize: 10.5,
+		fontWeight: FONT.semi,
+		color: "#DC2626",
+		marginTop: -4,
+		marginBottom: 6,
+		lineHeight: 14,
+	},
 	quickIconWrapAmber: {
 		width: 32,
 		height: 32,
@@ -1382,6 +1436,7 @@ const styles = StyleSheet.create({
 		flexDirection: "row",
 		alignItems: "center",
 		justifyContent: "space-between",
+		flexWrap: "wrap",
 		gap: 4,
 	},
 	quickCardPeriod: {

@@ -17,6 +17,7 @@ import { SolarBill } from '../types/solar';
 import { Divider, LedgerRow, InfoNote } from '../components/ui/UIKit';
 import { COLORS, SPACING, RADIUS, FONT, SHADOW } from '../constants/theme';
 import { deduplicateBills } from '../services/solarStorage';
+import { assessBillAnomaly, BillAnomalyAssessment } from '../domain/billAnomaly';
 import { formatToDDMMYYYY } from '../components/ui/DatePickerModal';
 
 interface BillsScreenProps {
@@ -37,6 +38,16 @@ export const BillsScreen: React.FC<BillsScreenProps> = ({
   const uniqueBills = useMemo(() => {
     return deduplicateBills(bills);
   }, [bills]);
+
+  // Anomaly / Load breach detection per bill relative to chronological prior bills
+  const anomalyByBillId = useMemo(() => {
+    const map = new Map<string, BillAnomalyAssessment>();
+    for (let i = 0; i < uniqueBills.length; i++) {
+      const b = uniqueBills[i];
+      map.set(b.id, assessBillAnomaly(b, uniqueBills.slice(i + 1)));
+    }
+    return map;
+  }, [uniqueBills]);
 
   // Extract unique years from bill periods
   const availableYears = useMemo(() => {
@@ -196,6 +207,8 @@ export const BillsScreen: React.FC<BillsScreenProps> = ({
       {/* ── Bill Cards List ── */}
       {filteredBills.map((bill) => {
         const expanded = expandedId === bill.id;
+        const anomaly = anomalyByBillId.get(bill.id);
+        const isAlert = Boolean(anomaly?.isAlert);
         const readInterval =
           bill.periodStart && bill.periodEnd
             ? `${formatToDDMMYYYY(bill.periodStart)} – ${formatToDDMMYYYY(bill.periodEnd)}`
@@ -224,17 +237,30 @@ export const BillsScreen: React.FC<BillsScreenProps> = ({
             id={`btn-expand-bill-${bill.id}`}
             activeOpacity={0.8}
             onPress={() => toggle(bill.id)}
-            style={[styles.billCard, expanded && styles.billCardExpanded]}
+            style={[
+              styles.billCard,
+              isAlert && styles.billCardAlert,
+              expanded && (isAlert ? styles.billCardAlertExpanded : styles.billCardExpanded),
+            ]}
           >
             {/* Top Row: Calendar Icon, Period, Read Interval & Amount Pill */}
             <View style={styles.billTopRow}>
-              <View style={styles.calIconBox}>
-                <Ionicons name="calendar-outline" size={18} color="#2563EB" />
+              <View style={[styles.calIconBox, isAlert && styles.calIconBoxAlert]}>
+                <Ionicons
+                  name={isAlert && anomaly ? anomaly.iconName : 'calendar-outline'}
+                  size={18}
+                  color={isAlert ? '#DC2626' : '#2563EB'}
+                />
               </View>
 
               <View style={styles.billTitleCol}>
                 <View style={styles.titleWithBadge}>
                   <Text style={styles.billPeriodTitle}>{bill.period}</Text>
+                  {isAlert && anomaly && (
+                    <View style={styles.anomalyTagPill}>
+                      <Text style={styles.anomalyTagText}>{anomaly.shortTag}</Text>
+                    </View>
+                  )}
                   {bill.needsReview && (
                     <View style={styles.warningPill}>
                       <Ionicons name="alert-circle" size={12} color={COLORS.danger} />
@@ -248,17 +274,33 @@ export const BillsScreen: React.FC<BillsScreenProps> = ({
                 </Text>
               </View>
 
-              <View style={styles.amountPill}>
-                <Text style={styles.amountPillText}>
+              <View style={[styles.amountPill, isAlert && styles.amountPillAlert]}>
+                <Text style={[styles.amountPillText, isAlert && styles.amountPillTextAlert]}>
                   ₹{Math.round(bill.billAmount).toLocaleString('en-IN')}
                 </Text>
                 <Ionicons
                   name={expanded ? 'chevron-up' : 'chevron-down'}
                   size={14}
-                  color="#64748B"
+                  color={isAlert ? '#DC2626' : '#64748B'}
                 />
               </View>
             </View>
+
+            {/* Load breach / Spike Highlight Strip */}
+            {isAlert && anomaly && (
+              <View style={styles.anomalyBanner}>
+                <Ionicons
+                  name={anomaly.iconName}
+                  size={14}
+                  color="#DC2626"
+                  style={styles.anomalyBannerIcon}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.anomalyBannerTitle}>{anomaly.title}</Text>
+                  <Text style={styles.anomalyBannerDetail}>{anomaly.detail}</Text>
+                </View>
+              </View>
+            )}
 
             {/* 3-Column Metrics Strip: Solar gen, Home consumed, Banked */}
             <View style={styles.metricsStrip}>
@@ -325,7 +367,39 @@ export const BillsScreen: React.FC<BillsScreenProps> = ({
                 <Divider style={{ marginVertical: SPACING.xs + 2 }} />
                 <Text style={styles.expandedSection}>BILL COMPONENTS (INR)</Text>
                 {bill.demandCharges !== undefined && (
-                  <LedgerRow label="Demand / Fixed Charge" value={`₹${bill.demandCharges.toFixed(2)}`} />
+                  <LedgerRow
+                    label="Demand / Fixed Charge"
+                    value={`₹${bill.demandCharges.toFixed(2)}`}
+                    valueColor={anomaly?.demandChangePct !== null && anomaly?.demandChangePct !== undefined && anomaly.demandChangePct >= 35 ? COLORS.danger : COLORS.text}
+                  />
+                )}
+                {bill.sanctionedLoadKw !== undefined && (
+                  <LedgerRow label="Sanctioned Load Limit" value={`${bill.sanctionedLoadKw.toFixed(2)} kW`} />
+                )}
+                {bill.recordedDemandKw !== undefined && (
+                  <LedgerRow
+                    label="Recorded Max Demand (MD)"
+                    value={
+                      bill.sanctionedLoadKw !== undefined && bill.recordedDemandKw > bill.sanctionedLoadKw
+                        ? `${bill.recordedDemandKw.toFixed(2)} kW (Breached)`
+                        : `${bill.recordedDemandKw.toFixed(2)} kW`
+                    }
+                    valueColor={
+                      bill.sanctionedLoadKw !== undefined && bill.recordedDemandKw > bill.sanctionedLoadKw
+                        ? COLORS.danger
+                        : COLORS.text
+                    }
+                  />
+                )}
+                {bill.billedDemandKw !== undefined && (
+                  <LedgerRow label="Billed Demand Quantity" value={`${bill.billedDemandKw.toFixed(2)} kW`} />
+                )}
+                {bill.penalDemandCharges !== undefined && bill.penalDemandCharges > 0 && (
+                  <LedgerRow
+                    label="Demand Penalty Charges"
+                    value={`₹${bill.penalDemandCharges.toFixed(2)}`}
+                    valueColor={COLORS.danger}
+                  />
                 )}
                 {bill.fppca !== undefined && (
                   <LedgerRow label="FPPCA Charge" value={`₹${bill.fppca.toFixed(2)}`} />
@@ -334,6 +408,14 @@ export const BillsScreen: React.FC<BillsScreenProps> = ({
                   <LedgerRow label="Prompt Rebate" value={`₹${bill.rebate.toFixed(2)}`} valueColor={COLORS.success} />
                 )}
                 <LedgerRow label="Total Amount Payable" value={`₹${bill.billAmount.toFixed(2)}`} valueColor={COLORS.text} />
+
+                {isAlert && anomaly && (
+                  <InfoNote
+                    text={`⚠️ ${anomaly.title}: ${anomaly.detail}`}
+                    color={COLORS.danger}
+                    style={{ marginTop: SPACING.xs + 2 }}
+                  />
+                )}
 
                 {bill.needsReview && (
                   <InfoNote
@@ -525,6 +607,14 @@ const styles = StyleSheet.create({
   billCardExpanded: {
     borderColor: '#CBD5E1',
   },
+  billCardAlert: {
+    borderColor: '#FCA5A5',
+    borderWidth: 1.5,
+    backgroundColor: '#FFFDFD',
+  },
+  billCardAlertExpanded: {
+    borderColor: '#EF4444',
+  },
   billTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -537,6 +627,9 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     alignItems: 'center',
   },
+  calIconBoxAlert: {
+    backgroundColor: '#FEE2E2',
+  },
   billTitleCol: {
     flex: 1,
     marginLeft: 10,
@@ -545,7 +638,45 @@ const styles = StyleSheet.create({
   titleWithBadge: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 6,
+  },
+  anomalyTagPill: {
+    backgroundColor: '#FEE2E2',
+    borderRadius: 8,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+  },
+  anomalyTagText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#DC2626',
+  },
+  anomalyBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    backgroundColor: '#FEF2F2',
+    borderWidth: 1,
+    borderColor: '#FECACA',
+    borderRadius: 10,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    marginTop: 10,
+  },
+  anomalyBannerIcon: {
+    marginTop: 1,
+  },
+  anomalyBannerTitle: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#991B1B',
+  },
+  anomalyBannerDetail: {
+    fontSize: 11,
+    color: '#B91C1C',
+    marginTop: 1,
+    lineHeight: 15,
   },
   billPeriodTitle: {
     fontSize: 15,
@@ -570,10 +701,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 5,
   },
+  amountPillAlert: {
+    backgroundColor: '#FEE2E2',
+  },
   amountPillText: {
     fontSize: 14,
     fontWeight: '700',
     color: '#0F172A',
+  },
+  amountPillTextAlert: {
+    color: '#DC2626',
   },
 
   // ── Metrics Strip (3 Columns) ──
