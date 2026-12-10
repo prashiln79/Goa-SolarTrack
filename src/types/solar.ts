@@ -62,6 +62,10 @@ export interface SolarBill {
   billNumber?: string;
   dueDate?: string;             // YYYY-MM-DD
   demandCharges?: number;       // Fixed / demand
+  sanctionedLoadKw?: number;    // Sanctioned / contract load (kW)
+  recordedDemandKw?: number;    // Recorded maximum demand MD (kW)
+  billedDemandKw?: number;      // Demand quantity billed (kW)
+  penalDemandCharges?: number;  // Penal charges on demand if any
   energyCharges?: number;
   fppca?: number;               // Fuel &amp; Power Purchase Cost Adjustment
   electricityDuty?: number;

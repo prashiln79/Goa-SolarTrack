@@ -42,6 +42,10 @@ export interface ParsedBillData {
   // Financials
   billAmount?: number;
   demandCharges?: number;
+  sanctionedLoadKw?: number;
+  recordedDemandKw?: number;
+  billedDemandKw?: number;
+  penalDemandCharges?: number;
   fppca?: number;
   rebate?: number;
   tariffCategory?: string;
@@ -906,8 +910,51 @@ export function parseGoaBillText(text: string): ParsedBillData {
       const val = safeParseFloat(rebateMatch[1]);
       if (val !== undefined) result.rebate = -Math.abs(val);
     }
+
+    const penalDemandMatch =
+      clean.match(/(\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?\s+Penal Charges\(Demand Charges\)/i) ||
+      clean.match(/Penal Charges\s*\(Demand Charges\)\s*[:\-]?\s*(\d+(?:\.\d+)?)/i);
+    if (penalDemandMatch?.[1]) {
+      const val = safeParseFloat(penalDemandMatch[1]);
+      if (val !== undefined && val > 0) result.penalDemandCharges = val;
+    }
   } catch (e) {
     warnings.push(`Detailed charges parse failed: ${e}`);
+  }
+
+  // ── 9b. Sanctioned Load & Recorded / Billed Demand (KW) ──
+  try {
+    const sanLoadMatch =
+      clean.match(/Sanctioned Load\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*KW/i) ||
+      clean.match(/San\.?\s*Load\s*[:\-]?\s*(\d+(?:\.\d+)?)\s*KW/i);
+    if (sanLoadMatch?.[1]) {
+      const val = safeParseFloat(sanLoadMatch[1]);
+      if (val !== undefined && val > 0 && val <= 500) {
+        result.sanctionedLoadKw = val;
+      }
+    }
+
+    const kwFullRow = clean.match(
+      /\bKW\s+(\d{1,2}[\/\.\-]\d{1,2}[\/\.\-]\d{4})\s+(\d+(?:\.\d+)?)\s+(\d{1,2}[\/\.\-]\d{1,2}[\/\.\-]\d{4})\s+(\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\s+(\d+(?:\.\d+)?)/i
+    );
+    if (kwFullRow) {
+      const val = safeParseFloat(kwFullRow[5]) ?? safeParseFloat(kwFullRow[2]);
+      if (val !== undefined && val >= 0 && val <= 500) {
+        result.recordedDemandKw = val;
+      }
+    }
+
+    const billedDemandMatch = clean.match(
+      /(\d+(?:\.\d+)?)\s+\d+(?:\.\d+)?\s+\d+(?:\.\d+)?\s+(\d+(?:\.\d+)?)\s+Amount\s+Rate\s+Quantity/i
+    );
+    if (billedDemandMatch?.[2]) {
+      const val = safeParseFloat(billedDemandMatch[2]);
+      if (val !== undefined && val > 0 && val <= 500) {
+        result.billedDemandKw = val;
+      }
+    }
+  } catch (e) {
+    warnings.push(`Load/Demand parse failed: ${e}`);
   }
 
   // ── 10. Tariff Category ──

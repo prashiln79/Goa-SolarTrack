@@ -3,9 +3,9 @@
   "version": "0.0.0",
   "scripts": {
     "ng": "ng",
-    "start": "ng serve",
-    "build": "ng build",
-    "build:gh": "ng build --configuration github-pages",
+    "start": "node init && ng serve",
+    "build": "node init && ng build",
+    "build:gh": "node init && ng build --configuration github-pages",
     "watch": "ng build --watch --configuration development",
     "test": "ng test"
   },
